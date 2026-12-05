@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DOVETAIL — Interlocking Word Joinery</title>
+  <link rel="stylesheet" href="./styles/workshop.css">
+</head>
+<body>
+  <div id="app" class="workshop-shell">
+    <header id="top-bar" class="top-bar" aria-label="Workshop header"></header>
+
+    <main class="workshop-main">
+      <section class="workbench-column" aria-label="Word joinery workbench">
+        <div class="canvas-frame">
+          <canvas id="joinery-canvas" width="900" height="516" aria-label="Dovetail interlocking word board"></canvas>
+        </div>
+        <div id="feedback-strip" class="feedback-strip" role="status" aria-live="polite"></div>
+        <div id="tile-rack" class="tile-rack" aria-label="Carved letter tile rack"></div>
+      </section>
+
+      <aside id="guide-rail" class="guide-rail" aria-label="Workshop rules and controls"></aside>
+    </main>
+
+    <div id="modal-layer" class="modal-layer hidden" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
