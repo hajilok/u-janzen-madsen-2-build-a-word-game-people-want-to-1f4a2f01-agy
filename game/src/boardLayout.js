@@ -1,9 +1,17 @@
-// Stepped staircase layout geometry and canvas hit-testing for DOVETAIL joinery boards.
+// Dynamic stepped-staircase geometry for both active workbench (920×516) and
+// full-width Live Victory Showcase (1252×404), plus canvas hit-testing.
 
 import { MAX_JOINTS } from './joinery.js';
 
-/** Compute balanced tile geometry so 12–18 columns and 4–7 rows frame cleanly inside 900×516. */
-export function computeBoardLayout(state, draftWord, draftLocksKeystone, keystoneOv) {
+/** Compute balanced tile geometry so 12–18 columns and 4–7 rows frame cleanly inside boardW×boardH. */
+export function computeBoardLayout(
+  state,
+  draftWord,
+  draftLocksKeystone,
+  keystoneOv,
+  boardW = BOARD_W,
+  boardH = BOARD_H,
+) {
   const chain = state.chain;
   const showActiveRow = state.status === 'playing' && state.jointsUsed < MAX_JOINTS;
   const lastEntry = chain[chain.length - 1];
@@ -31,21 +39,33 @@ export function computeBoardLayout(state, draftWord, draftLocksKeystone, keyston
   maxCol = Math.max(maxCol, keystoneCol + state.blueprint.keystone.length);
 
   const totalRows = chain.length + (showActiveRow ? 1 : 0) + 1;
-  const padX = 32;
-  const usableW = BOARD_W - padX * 2;
-  const colPitch = Math.min(54, Math.max(40, Math.floor(usableW / Math.max(maxCol, 10))));
+  const compact = boardH < 450;
+  const padX = compact ? 52 : 28;
+  const usableW = boardW - padX * 2;
+  const maxPitch = compact ? 56 : 54;
+  const colPitch = Math.min(maxPitch, Math.max(40, Math.floor(usableW / Math.max(maxCol, 10))));
   const tileW = colPitch - 4;
 
-  const tileH = totalRows <= 6 ? 52 : 45;
-  const gapY = totalRows <= 6 ? 24 : 18;
+  let tileH;
+  let gapY;
+  if (compact) {
+    tileH = totalRows <= 6 ? 44 : 38;
+    gapY = totalRows <= 6 ? 17 : 13;
+  } else {
+    tileH = totalRows <= 6 ? 52 : 45;
+    gapY = totalRows <= 6 ? 24 : 18;
+  }
   const rowPitch = tileH + gapY;
 
   const gridW = maxCol * colPitch - 4;
   const gridH = totalRows * rowPitch - gapY;
-  const originX = Math.round((BOARD_W - gridW) / 2);
-  const originY = Math.round((BOARD_H - gridH) / 2) + 4;
+  const originX = Math.round((boardW - gridW) / 2);
+  const originY = Math.round((boardH - gridH) / 2) + (compact ? 6 : 6);
 
   return {
+    boardW,
+    boardH,
+    compact,
     maxCol,
     totalRows,
     colPitch,
@@ -79,5 +99,7 @@ export function getJointSparkOrigin(layout, rowIndex, colOffset, overlapLen) {
   };
 }
 
-export const BOARD_W = 900;
+export const BOARD_W = 920;
 export const BOARD_H = 516;
+export const VICTORY_BOARD_W = 1252;
+export const VICTORY_BOARD_H = 404;

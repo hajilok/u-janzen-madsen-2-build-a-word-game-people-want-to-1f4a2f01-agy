@@ -1,16 +1,19 @@
-// Round state machine, telepathic dual keyboard/click drafting, undo stack, and score storage.
+// Round state machine, Brass Shim wild-tenon lifecycle, dual keyboard/click drafting,
+// undo stack (with full Shim refund), and itemized score breakdown.
 
 import { buildRackTiles, computeStarGrade } from './blueprints.js';
 import {
   findValidSeams,
   MAX_JOINTS,
   MAX_WORD_LEN,
+  PURE_WOOD_SHIM_BONUS,
+  SHIM_TILE_ID,
   SPARED_JOINT_BONUS,
   SPARED_TILE_BONUS,
   validateWordMove,
 } from './joinery.js';
 
-/** Create a clean initial round state for a given blueprint. */
+/** Create a clean initial round state for a given blueprint (includes 1× unspent Brass Shim). */
 export function createWorkshopState(blueprint, lexicon) {
   const anchor = blueprint.anchor.toLowerCase();
   const initialSeam = defaultSeamFor(anchor, lexicon);
@@ -26,19 +29,25 @@ export function createWorkshopState(blueprint, lexicon) {
         overlapText: '',
         spentTileIds: [],
         gildedTileIndices: [],
+        shimTileIndex: -1,
+        usesShim: false,
         points: 0,
         gildedBonus: 0,
         keystoneBonus: 0,
+        totalPoints: 0,
         isAnchor: true,
         forgedAt: 0,
       },
     ],
     rack: buildRackTiles(blueprint),
+    shimSpent: false,
+    shimSpentAtJoint: null,
     draft: {
       seamLen: initialSeam,
       typedSeamCount: 0,
-      tileIds: [],
+      slots: [],          // [{ letter, tileId, gilded, isShim }]
       missingChars: [],
+      shimArmed: false,
     },
     jointsUsed: 0,
     score: 0,
@@ -53,22 +62,23 @@ export function createWorkshopState(blueprint, lexicon) {
   };
 }
 
-/** Forge the drafted word onto the chain, spend its rack tiles, and check Keystone lock. */
+/** Forge the drafted word onto the chain, spend rack tiles / Brass Shim, and check Keystone lock. */
 export function commitWordMove(state, lexicon, nowMs = performance.now()) {
   if (state.status !== 'playing') return { ok: false };
   if (state.draft.missingChars.length > 0) {
     const miss = state.draft.missingChars.map((c) => `[${c.toUpperCase()}]`).join('');
-    state.lastError = `MISSING RACK TILE ${miss} — TRY A DEEPER OVERLAP`;
+    state.lastError = !state.shimSpent && state.draft.missingChars.length === 1
+      ? `MISSING RACK TILE ${miss} — CLICK [✦ SHIM] TO BRIDGE IT`
+      : `MISSING RACK TILE ${miss} — TRY A DEEPER OVERLAP`;
     state.shakeTime = nowMs;
     return { ok: false, reason: state.lastError };
   }
 
   const prev = state.chain[state.chain.length - 1];
-  const byId = new Map(state.rack.map((t) => [t.id, t]));
-  const suffix = state.draft.tileIds.map((id) => byId.get(id)?.letter ?? '').join('');
+  const suffix = state.draft.slots.map((s) => s.letter).join('');
   const word = prev.word.slice(-state.draft.seamLen) + suffix;
 
-  const check = validateWordMove(state, word, lexicon, state.draft.tileIds);
+  const check = validateWordMove(state, word, lexicon, state.draft.slots);
   if (!check.ok) {
     state.lastError = check.reason;
     state.shakeTime = nowMs;
@@ -76,13 +86,25 @@ export function commitWordMove(state, lexicon, nowMs = performance.now()) {
   }
 
   const jointIndex = state.jointsUsed + 1;
+  const byId = new Map(state.rack.map((t) => [t.id, t]));
   const gildedTileIndices = [];
+  let shimTileIndex = -1;
+
   for (let i = 0; i < check.usedIds.length; i += 1) {
-    const tile = byId.get(check.usedIds[i]);
-    tile.spent = true;
-    tile.spentAtJoint = jointIndex;
-    if (tile.gilded) {
-      gildedTileIndices.push(check.overlapLen + i);
+    const id = check.usedIds[i];
+    if (id === SHIM_TILE_ID) {
+      state.shimSpent = true;
+      state.shimSpentAtJoint = jointIndex;
+      shimTileIndex = check.overlapLen + i;
+      continue;
+    }
+    const tile = byId.get(id);
+    if (tile) {
+      tile.spent = true;
+      tile.spentAtJoint = jointIndex;
+      if (tile.gilded) {
+        gildedTileIndices.push(check.overlapLen + i);
+      }
     }
   }
 
@@ -94,6 +116,8 @@ export function commitWordMove(state, lexicon, nowMs = performance.now()) {
     overlapText: check.overlapText,
     spentTileIds: check.usedIds,
     gildedTileIndices,
+    shimTileIndex,
+    usesShim: check.usesShim,
     points: check.scoring.seamTotal,
     gildedBonus: check.scoring.gildedBonus,
     keystoneBonus: check.scoring.keystoneBonus,
@@ -116,8 +140,9 @@ export function commitWordMove(state, lexicon, nowMs = performance.now()) {
     state.keystoneLockLen = check.keystoneOverlap;
     const sparedJoints = MAX_JOINTS - state.jointsUsed;
     const sparedTiles = state.rack.filter((t) => !t.spent).length;
-    state.score += sparedJoints * SPARED_JOINT_BONUS + sparedTiles * SPARED_TILE_BONUS;
-    state.modal = 'recap';
+    const pureBonus = state.shimSpent ? 0 : PURE_WOOD_SHIM_BONUS;
+    state.score += sparedJoints * SPARED_JOINT_BONUS + sparedTiles * SPARED_TILE_BONUS + pureBonus;
+    state.modal = null; // Live Split Victory Showcase keeps completed board unblurred!
     clearDraft(state);
     const grade = computeStarGrade(state.score, state.blueprint.parScore, true);
     saveBestScore(state.blueprint.id, state.score, grade.stars);
@@ -127,7 +152,7 @@ export function commitWordMove(state, lexicon, nowMs = performance.now()) {
   clearDraft(state);
   if (state.jointsUsed >= MAX_JOINTS) {
     state.status = 'lost';
-    state.modal = 'recap';
+    state.modal = null; // Live Split Incomplete Drawer keeps board visible for review/undo!
     return { ok: true, won: false, lost: true, entry, check };
   }
 
@@ -135,12 +160,17 @@ export function commitWordMove(state, lexicon, nowMs = performance.now()) {
   return { ok: true, won: false, lost: false, entry, check };
 }
 
-/** Undo the most recently forged joint and refund its rack tiles and points. */
+/** Undo the most recently forged joint and refund its rack tiles, Brass Shim, and points. */
 export function undoLastJoint(state, lexicon) {
   if (state.chain.length <= 1) return { changed: false };
   const removed = state.chain.pop();
   const byId = new Map(state.rack.map((t) => [t.id, t]));
   for (const id of removed.spentTileIds) {
+    if (id === SHIM_TILE_ID) {
+      state.shimSpent = false;
+      state.shimSpentAtJoint = null;
+      continue;
+    }
     const tile = byId.get(id);
     if (tile) {
       tile.spent = false;
@@ -167,7 +197,34 @@ export function undoLastJoint(state, lexicon) {
   return { changed: true, action: 'undo', removed };
 }
 
-/** Handle keyboard A–Z typing with automatic full-word seam recognition and suffix fallback. */
+/** Arm the Brass Shim wild tenon (or instantly convert a missing red draft letter into a Shim!). */
+export function toggleBrassShim(state) {
+  if (state.status !== 'playing' || state.shimSpent) return { changed: false };
+  state.lastError = null;
+  state.hintBanner = null;
+
+  // If the Shim is already staged inside the current draft, remove it back to its holster.
+  const existingIdx = state.draft.slots.findIndex((s) => s.isShim);
+  if (existingIdx !== -1) {
+    state.draft.slots.splice(existingIdx, 1);
+    state.draft.shimArmed = false;
+    return { changed: true, action: 'shim-remove' };
+  }
+
+  // If the player has 1 red missing letter typed, convert it directly into a riveted Brass Shim!
+  if (state.draft.missingChars.length === 1) {
+    const ch = state.draft.missingChars.pop();
+    state.draft.typedSeamCount = state.draft.seamLen;
+    state.draft.slots.push({ letter: ch, tileId: SHIM_TILE_ID, gilded: false, isShim: true });
+    state.draft.shimArmed = false;
+    return { changed: true, action: 'shim-stamp', letter: ch };
+  }
+
+  state.draft.shimArmed = !state.draft.shimArmed;
+  return { changed: true, action: state.draft.shimArmed ? 'shim-arm' : 'shim-disarm' };
+}
+
+/** Handle keyboard A–Z typing with automatic full-word seam recognition and Brass Shim stamping. */
 export function handleTypedLetter(state, rawChar, lexicon) {
   if (state.status !== 'playing') return { changed: false };
   const ch = String(rawChar || '').toLowerCase();
@@ -176,11 +233,23 @@ export function handleTypedLetter(state, rawChar, lexicon) {
   state.lastError = null;
   state.hintBanner = null;
 
+  const totalLen = state.draft.seamLen + state.draft.slots.length + state.draft.missingChars.length;
+
+  // Armed Brass Shim immediately stamps ANY A–Z letter onto the active draft!
+  if (state.draft.shimArmed && !state.shimSpent && !state.draft.slots.some((s) => s.isShim)) {
+    if (totalLen >= MAX_WORD_LEN) return { changed: false };
+    state.draft.typedSeamCount = state.draft.seamLen;
+    state.draft.missingChars = [];
+    state.draft.slots.push({ letter: ch, tileId: SHIM_TILE_ID, gilded: false, isShim: true });
+    state.draft.shimArmed = false;
+    return { changed: true, action: 'shim-stamp', letter: ch };
+  }
+
   const prevWord = state.chain[state.chain.length - 1].word;
   const seams = findValidSeams(prevWord, lexicon);
   const curSeam = prevWord.slice(-state.draft.seamLen);
 
-  if (state.draft.tileIds.length === 0 && state.draft.missingChars.length === 0) {
+  if (state.draft.slots.length === 0 && state.draft.missingChars.length === 0) {
     if (state.draft.typedSeamCount === 0) {
       if (ch === curSeam[0]) {
         state.draft.typedSeamCount = 1;
@@ -209,18 +278,19 @@ export function handleTypedLetter(state, rawChar, lexicon) {
       state.draft.typedSeamCount = state.draft.seamLen;
       for (const rc of recovered) {
         const t = pickAvailableTile(state, rc);
-        if (t) state.draft.tileIds.push(t.id);
+        if (t) state.draft.slots.push({ letter: t.letter, tileId: t.id, gilded: t.gilded, isShim: false });
         else state.draft.missingChars.push(rc);
       }
     }
   }
 
-  const totalLen = state.draft.seamLen + state.draft.tileIds.length + state.draft.missingChars.length;
-  if (totalLen >= MAX_WORD_LEN) return { changed: false };
+  if (state.draft.seamLen + state.draft.slots.length + state.draft.missingChars.length >= MAX_WORD_LEN) {
+    return { changed: false };
+  }
 
   const tile = pickAvailableTile(state, ch);
   if (tile) {
-    state.draft.tileIds.push(tile.id);
+    state.draft.slots.push({ letter: tile.letter, tileId: tile.id, gilded: tile.gilded, isShim: false });
     return { changed: true, action: 'add', tile };
   }
   state.draft.missingChars.push(ch);
@@ -232,22 +302,23 @@ export function toggleRackTileInDraft(state, tileId) {
   if (state.status !== 'playing') return { changed: false };
   state.lastError = null;
   state.hintBanner = null;
+  state.draft.shimArmed = false;
 
   const tile = state.rack.find((t) => t.id === tileId);
   if (!tile || tile.spent) return { changed: false };
 
-  const existingIdx = state.draft.tileIds.indexOf(tileId);
+  const existingIdx = state.draft.slots.findIndex((s) => !s.isShim && s.tileId === tileId);
   if (existingIdx !== -1) {
-    state.draft.tileIds.splice(existingIdx, 1);
+    state.draft.slots.splice(existingIdx, 1);
     return { changed: true, action: 'remove', tile };
   }
 
-  const totalLen = state.draft.seamLen + state.draft.tileIds.length + state.draft.missingChars.length;
+  const totalLen = state.draft.seamLen + state.draft.slots.length + state.draft.missingChars.length;
   if (totalLen >= MAX_WORD_LEN) return { changed: false };
 
   state.draft.typedSeamCount = state.draft.seamLen;
   state.draft.missingChars = [];
-  state.draft.tileIds.push(tileId);
+  state.draft.slots.push({ letter: tile.letter, tileId: tile.id, gilded: tile.gilded, isShim: false });
   return { changed: true, action: 'add', tile };
 }
 
@@ -260,6 +331,7 @@ export function selectSeamLength(state, seamLen, lexicon) {
   state.draft.seamLen = seamLen;
   state.draft.typedSeamCount = 0;
   state.draft.missingChars = [];
+  state.draft.shimArmed = false;
   state.lastError = null;
   return true;
 }
@@ -274,16 +346,20 @@ export function cycleSeamLength(state, lexicon) {
   return selectSeamLength(state, next.len, lexicon);
 }
 
-/** Delete last drafted letter, reset seam echo, or undo last joint when draft is empty. */
+/** Delete last drafted letter, disarm Shim, or undo last joint when draft is empty. */
 export function backspaceDraft(state, lexicon) {
   if (state.status !== 'playing') return { changed: false };
   state.lastError = null;
+  if (state.draft.shimArmed) {
+    state.draft.shimArmed = false;
+    return { changed: true, action: 'shim-disarm' };
+  }
   if (state.draft.missingChars.length > 0) {
     state.draft.missingChars.pop();
     return { changed: true, action: 'pop' };
   }
-  if (state.draft.tileIds.length > 0) {
-    state.draft.tileIds.pop();
+  if (state.draft.slots.length > 0) {
+    state.draft.slots.pop();
     return { changed: true, action: 'pop' };
   }
   if (state.draft.typedSeamCount > 0) {
@@ -296,15 +372,16 @@ export function backspaceDraft(state, lexicon) {
   return { changed: false };
 }
 
-/** Clear all staged suffix tiles without undoing previously locked joints. */
+/** Clear all staged suffix tiles and disarm Brass Shim without undoing locked joints. */
 export function clearDraft(state) {
-  state.draft.tileIds = [];
+  state.draft.slots = [];
   state.draft.missingChars = [];
   state.draft.typedSeamCount = 0;
+  state.draft.shimArmed = false;
   state.lastError = null;
 }
 
-/** Compute itemized round-end score breakdown with transparent tile and par bonuses. */
+/** Compute itemized round-end score breakdown with transparent tile, par, and Pure Wood bonuses. */
 export function computeEndBreakdown(state) {
   const seamWords = state.chain.reduce((sum, e) => sum + (e.points || 0), 0);
   const gilded = state.chain.reduce((sum, e) => sum + (e.gildedBonus || 0), 0);
@@ -314,6 +391,7 @@ export function computeEndBreakdown(state) {
   const won = state.status === 'won';
   const sparedTilesBonus = won ? sparedTilesCount * SPARED_TILE_BONUS : 0;
   const sparedJointsBonus = won ? sparedJointsCount * SPARED_JOINT_BONUS : 0;
+  const pureWoodBonus = won && !state.shimSpent ? PURE_WOOD_SHIM_BONUS : 0;
   const grade = computeStarGrade(state.score, state.blueprint.parScore, won);
   return {
     seamWords,
@@ -323,6 +401,7 @@ export function computeEndBreakdown(state) {
     sparedJointsCount,
     sparedTilesBonus,
     sparedJointsBonus,
+    pureWoodBonus,
     sparedBonus: sparedTilesBonus + sparedJointsBonus,
     total: state.score,
     grade,
@@ -353,19 +432,19 @@ export function saveBestScore(blueprintId, score, stars) {
   }
 }
 
-const STORAGE_KEY = 'dovetail_workshop_best_v1';
+const STORAGE_KEY = 'dovetail_workshop_best_v2';
 
 function defaultSeamFor(prevWord, lexicon) {
   const seams = findValidSeams(prevWord, lexicon);
-  const pref3 = seams.find((s) => s.len === 3);
-  if (pref3) return pref3.len;
   const pref4 = seams.find((s) => s.len === 4);
   if (pref4) return pref4.len;
+  const pref3 = seams.find((s) => s.len === 3);
+  if (pref3) return pref3.len;
   return seams[0]?.len ?? 2;
 }
 
 function pickAvailableTile(state, ch) {
-  const inDraft = new Set(state.draft.tileIds);
+  const inDraft = new Set(state.draft.slots.filter((s) => !s.isShim).map((s) => s.tileId));
   const candidates = state.rack.filter((t) => !t.spent && !inDraft.has(t.id) && t.letter === ch);
   if (candidates.length === 0) return null;
   candidates.sort((a, b) => Number(b.gilded) - Number(a.gilded));

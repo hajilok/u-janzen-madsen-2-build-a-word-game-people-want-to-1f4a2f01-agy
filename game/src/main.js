@@ -1,7 +1,8 @@
-// DOVETAIL entrypoint — orchestrates single-responsibility modules in exact Criterion #5 order:
-// joinery -> lexicon -> blueprints -> state -> boardLayout -> boardRenderer -> hud -> input -> sound.
+// DOVETAIL entrypoint — orchestrates 12 single-responsibility modules in Criterion #5 order:
+// joinery -> caliper -> lexicon -> blueprints -> state -> boardLayout -> woodcraft -> boardRenderer -> hud -> input -> sound.
 
 import { evaluateDraftFeedback } from './joinery.js';
+import { measureSeamCraftability } from './caliper.js';
 import { loadWorkshopLexicon } from './lexicon.js';
 import { computeBlueprintHint, createSeededBlueprint, getCuratedBlueprints } from './blueprints.js';
 import {
@@ -13,6 +14,7 @@ import {
   handleTypedLetter,
   loadBestScores,
   selectSeamLength,
+  toggleBrassShim,
   toggleRackTileInDraft,
   undoLastJoint,
 } from './state.js';
@@ -60,6 +62,7 @@ export async function startDovetailWorkshop() {
     lexiconWords: lexicon.stats.totalWords,
     boardWidth: BOARD_W,
     evaluateDraft: () => evaluateDraftFeedback(session.state, lexicon),
+    measureCaliper: () => measureSeamCraftability(session.state, lexicon),
   };
 
   runWorkshopLoop(session);
@@ -86,16 +89,16 @@ export function commitAndAnimateMove(session, syncUI) {
     syncUI();
     return;
   }
+  syncUI();
   if (renderer.lastLayout) {
     const pos = getJointSparkOrigin(renderer.lastLayout, state.chain.length - 1, res.entry.colOffset, res.entry.overlapLen);
-    spawnSeamSparks(renderer, pos.x, pos.y, res.won ? 40 : 22, true);
+    spawnSeamSparks(renderer, pos.x, pos.y, res.won ? 42 : 24, true);
   }
   if (res.won) playKeystoneLock(audio);
-  else playSeamSnap(audio, res.entry.overlapLen, res.check.gildedCount);
-  syncUI();
+  else playSeamSnap(audio, res.entry.overlapLen, res.check.gildedCount + (res.check.usesShim ? 1 : 0));
 }
 
-/** Build the unified action handlers shared by keyboard, rack clicks, and canvas pointers. */
+/** Build the unified action handlers shared by keyboard, rack clicks, Brass Shim, and canvas pointers. */
 export function createWorkshopHandlers(session, syncUI) {
   const loadBlueprint = (blueprint) => {
     const soundOn = session.state.soundEnabled;
@@ -110,7 +113,7 @@ export function createWorkshopHandlers(session, syncUI) {
       const res = handleTypedLetter(session.state, ch, session.lexicon);
       if (res.changed) {
         if (res.action === 'missing') playInvalidKnock(session.audio);
-        else playTileTap(session.audio, Boolean(res.tile?.gilded));
+        else playTileTap(session.audio, Boolean(res.tile?.gilded || res.action === 'shim-stamp'));
         syncUI();
       }
     },
@@ -118,6 +121,13 @@ export function createWorkshopHandlers(session, syncUI) {
       const res = toggleRackTileInDraft(session.state, tileId);
       if (res.changed) {
         playTileTap(session.audio, Boolean(res.tile?.gilded));
+        syncUI();
+      }
+    },
+    onToggleShim: () => {
+      const res = toggleBrassShim(session.state);
+      if (res.changed) {
+        playTileTap(session.audio, true);
         syncUI();
       }
     },
@@ -165,7 +175,10 @@ export function createWorkshopHandlers(session, syncUI) {
       clearDraft(session.state);
       selectSeamLength(session.state, hint.overlapLen, session.lexicon);
       for (const ch of hint.suffix) {
-        handleTypedLetter(session.state, ch, session.lexicon);
+        const step = handleTypedLetter(session.state, ch, session.lexicon);
+        if (step.action === 'missing' && !session.state.shimSpent) {
+          toggleBrassShim(session.state);
+        }
       }
       session.state.hintBanner = hint;
       playSeamToggle(session.audio);
@@ -215,7 +228,7 @@ export function createWorkshopHandlers(session, syncUI) {
       playSeamToggle(session.audio);
     },
     onCanvasClick: (x, y) => {
-      if (session.state.modal) return;
+      if (session.state.modal || session.state.status !== 'playing') return;
       const seamLen = hitTestBoardSeam(session.renderer.seamHitBoxes, x, y);
       if (seamLen !== null && selectSeamLength(session.state, seamLen, session.lexicon)) {
         playSeamToggle(session.audio);
@@ -223,7 +236,7 @@ export function createWorkshopHandlers(session, syncUI) {
       }
     },
     onCanvasHover: (x, y) => {
-      if (session.state.modal) return;
+      if (session.state.modal || session.state.status !== 'playing') return;
       const seamLen = x >= 0 ? hitTestBoardSeam(session.renderer.seamHitBoxes, x, y) : null;
       if (seamLen !== session.renderer.hoveredSeamLen) {
         session.renderer.hoveredSeamLen = seamLen;

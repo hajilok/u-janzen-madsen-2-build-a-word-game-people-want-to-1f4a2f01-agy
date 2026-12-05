@@ -1,4 +1,4 @@
-// Core dovetail word-overlap rules, rack-tile matching, scoring math, and live move diagnostics.
+// Core dovetail word-overlap rules, rack+Brass Shim matching, scoring math, and live diagnostics.
 
 /** Longest legal dovetail overlap (2–4 letters) where prevWord's tail equals nextWord's prefix. */
 export function findBestOverlap(prevWord, nextWord) {
@@ -33,15 +33,26 @@ export function findKeystoneOverlap(word, keystone) {
   return findBestOverlap(word, keystone);
 }
 
-/** Match trailing suffix letters against available rack tiles (preferring gilded ★ tiles on ties). */
-export function matchRackTiles(suffix, rack, preferGilded = true) {
+/** Match trailing suffix letters against available rack tiles (optionally allowing 1 Brass Shim). */
+export function matchRackTiles(suffix, rack, preferGilded = true, allowShim = false) {
   const usedIds = [];
   const missing = [];
   const taken = new Set();
-  for (const rawCh of String(suffix || '').toLowerCase()) {
+  let shimChar = null;
+  let shimSuffixIndex = -1;
+
+  const chars = String(suffix || '').toLowerCase();
+  for (let i = 0; i < chars.length; i += 1) {
+    const rawCh = chars[i];
     const candidates = rack.filter((t) => !t.spent && !taken.has(t.id) && t.letter === rawCh);
     if (candidates.length === 0) {
-      missing.push(rawCh);
+      if (allowShim && shimChar === null) {
+        shimChar = rawCh;
+        shimSuffixIndex = i;
+        usedIds.push(SHIM_TILE_ID);
+      } else {
+        missing.push(rawCh);
+      }
       continue;
     }
     candidates.sort((a, b) => (preferGilded ? Number(b.gilded) - Number(a.gilded) : Number(a.gilded) - Number(b.gilded)));
@@ -49,7 +60,14 @@ export function matchRackTiles(suffix, rack, preferGilded = true) {
     taken.add(pick.id);
     usedIds.push(pick.id);
   }
-  return { ok: missing.length === 0, usedIds, missing };
+  return {
+    ok: missing.length === 0,
+    usedIds,
+    missing,
+    usesShim: shimChar !== null,
+    shimChar,
+    shimSuffixIndex,
+  };
 }
 
 /** Compute deterministic breakdown for a single dovetail joint move. */
@@ -68,8 +86,8 @@ export function scoreJoineryMove({ word, overlapLen, gildedCount = 0, keystoneOv
   };
 }
 
-/** Validate a candidate word against current chain, lexicon, and remaining rack tiles. */
-export function validateWordMove(state, rawWord, lexicon, explicitTileIds = null) {
+/** Validate a candidate word against current chain, lexicon, remaining rack, and optional Brass Shim. */
+export function validateWordMove(state, rawWord, lexicon, explicitSlots = null) {
   const word = String(rawWord || '').toLowerCase().trim();
   const prevWord = state.chain[state.chain.length - 1].word;
   const keystone = state.blueprint.keystone;
@@ -99,36 +117,65 @@ export function validateWordMove(state, rawWord, lexicon, explicitTileIds = null
     return { ok: false, reason: `"${word.toUpperCase()}" WAS ALREADY FORGED IN THIS CHAIN` };
   }
 
+  const byId = new Map(state.rack.map((t) => [t.id, t]));
   let usedIds = [];
-  if (explicitTileIds && explicitTileIds.length === suffix.length) {
-    const byId = new Map(state.rack.map((t) => [t.id, t]));
+  let usesShim = false;
+  let shimChar = null;
+  let shimWordIndex = -1;
+
+  if (explicitSlots && explicitSlots.length === suffix.length) {
     let validExplicit = true;
     const seen = new Set();
+    let localShimCount = 0;
+    const resolvedIds = [];
+
     for (let i = 0; i < suffix.length; i += 1) {
-      const tile = byId.get(explicitTileIds[i]);
-      if (!tile || tile.spent || seen.has(tile.id) || tile.letter !== suffix[i]) {
-        validExplicit = false;
-        break;
+      const slot = explicitSlots[i];
+      if (slot.isShim) {
+        if (state.shimSpent || localShimCount > 0 || slot.letter !== suffix[i]) {
+          validExplicit = false;
+          break;
+        }
+        localShimCount += 1;
+        usesShim = true;
+        shimChar = slot.letter;
+        shimWordIndex = overlapLen + i;
+        resolvedIds.push(SHIM_TILE_ID);
+      } else {
+        const tile = byId.get(slot.tileId);
+        if (!tile || tile.spent || seen.has(tile.id) || tile.letter !== suffix[i]) {
+          validExplicit = false;
+          break;
+        }
+        seen.add(tile.id);
+        resolvedIds.push(tile.id);
       }
-      seen.add(tile.id);
     }
-    if (validExplicit) usedIds = [...explicitTileIds];
+    if (validExplicit) usedIds = resolvedIds;
+    else {
+      usesShim = false;
+      shimChar = null;
+      shimWordIndex = -1;
+    }
   }
 
   if (usedIds.length === 0) {
-    const matched = matchRackTiles(suffix, state.rack, true);
+    const matched = matchRackTiles(suffix, state.rack, true, !state.shimSpent);
     if (!matched.ok) {
       const missStr = matched.missing.map((c) => `[${c.toUpperCase()}]`).join('');
-      return { ok: false, reason: `MISSING RACK TILE ${missStr} — TRY A DEEPER OVERLAP` };
+      const shimTip = !state.shimSpent ? ' OR CLICK [✦ SHIM]' : '';
+      return { ok: false, reason: `MISSING RACK TILE ${missStr}${shimTip}` };
     }
     usedIds = matched.usedIds;
+    usesShim = matched.usesShim;
+    shimChar = matched.shimChar;
+    shimWordIndex = matched.shimSuffixIndex >= 0 ? overlapLen + matched.shimSuffixIndex : -1;
   }
 
   if (!lexicon.validWords.has(word)) {
     return { ok: false, reason: `"${word.toUpperCase()}" IS NOT IN THE WORKSHOP LEXICON` };
   }
 
-  const byId = new Map(state.rack.map((t) => [t.id, t]));
   const gildedCount = usedIds.reduce((sum, id) => sum + (byId.get(id)?.gilded ? 1 : 0), 0);
   const keystoneOverlap = findKeystoneOverlap(word, keystone);
   const scoring = scoreJoineryMove({ word, overlapLen, gildedCount, keystoneOverlap });
@@ -141,6 +188,9 @@ export function validateWordMove(state, rawWord, lexicon, explicitTileIds = null
     suffix,
     usedIds,
     gildedCount,
+    usesShim,
+    shimChar,
+    shimWordIndex,
     keystoneOverlap,
     locksKeystone: keystoneOverlap >= MIN_OVERLAP,
     scoring,
@@ -154,15 +204,25 @@ export function evaluateDraftFeedback(state, lexicon) {
   }
   const prevWord = state.chain[state.chain.length - 1].word;
   const seamText = prevWord.slice(-state.draft.seamLen);
-  const byId = new Map(state.rack.map((t) => [t.id, t]));
-  const suffixChars = state.draft.tileIds.map((id) => byId.get(id)?.letter ?? '').join('');
+  const suffixChars = state.draft.slots.map((s) => s.letter).join('');
   const missingChars = state.draft.missingChars;
+
+  if (state.draft.shimArmed) {
+    return {
+      kind: 'shim',
+      text: `✦ BRASS SHIM ARMED — TYPE ANY LETTER A–Z TO STAMP A WILD TENON (OR PRESS ESC)`,
+      preview: null,
+    };
+  }
 
   if (missingChars.length > 0) {
     const missStr = missingChars.map((c) => `[${c.toUpperCase()}]`).join('');
+    const shimHint = !state.shimSpent && missingChars.length === 1 && !state.draft.slots.some((s) => s.isShim)
+      ? ' · PRESS [1] OR CLICK [✦ SHIM] TO BRIDGE IT!'
+      : ' · PRESS BACKSPACE OR TRY ANOTHER SEAM';
     return {
       kind: 'error',
-      text: `✗ MISSING RACK TILE ${missStr} — PRESS BACKSPACE OR TRY ANOTHER SEAM`,
+      text: `✗ MISSING RACK TILE ${missStr}${shimHint}`,
       preview: null,
     };
   }
@@ -171,24 +231,26 @@ export function evaluateDraftFeedback(state, lexicon) {
     const keyHint = state.blueprint.keystone.slice(0, 2).toUpperCase();
     return {
       kind: 'idle',
-      text: `SEAM "${seamText.toUpperCase()}" (FREE ×${state.draft.seamLen}) · TYPE A WORD OR CLICK RACK TILES · LOCK "${keyHint}+"`,
+      text: `SEAM "${seamText.toUpperCase()}" (FREE ×${state.draft.seamLen}) · TYPE WORD OR CLICK TILES · LOCK "${keyHint}+"`,
       preview: null,
     };
   }
 
   const candidate = seamText + suffixChars;
-  const check = validateWordMove(state, candidate, lexicon, state.draft.tileIds);
+  const check = validateWordMove(state, candidate, lexicon, state.draft.slots);
   if (check.ok) {
-    const tileLabels = check.usedIds.map((id) => {
-      const t = byId.get(id);
-      return `[${t.letter.toUpperCase()}${t.gilded ? '★' : ''}]`;
+    const byId = new Map(state.rack.map((t) => [t.id, t]));
+    const tileLabels = state.draft.slots.map((slot) => {
+      if (slot.isShim) return `[${slot.letter.toUpperCase()}✦]`;
+      const t = byId.get(slot.tileId);
+      return `[${slot.letter.toUpperCase()}${t?.gilded ? '★' : ''}]`;
     }).join('');
     const seamBadge = `${check.overlapLen}-TILE SEAM "${check.overlapText.toUpperCase()}" (FREE)`;
     if (check.locksKeystone) {
       const kText = state.blueprint.keystone.slice(0, check.keystoneOverlap).toUpperCase();
       return {
         kind: 'keystone',
-        text: `✓ ${seamBadge} · SPENDS ${tileLabels} · LOCKS KEYSTONE "${kText}" · +${check.scoring.total} PTS`,
+        text: `✓ ${seamBadge} · SPENDS ${tileLabels} · LOCKS KEYSTONE "${kText}" (×${check.keystoneOverlap}) · +${check.scoring.total} PTS`,
         preview: check,
       };
     }
@@ -214,6 +276,7 @@ export function evaluateDraftFeedback(state, lexicon) {
   };
 }
 
+export const SHIM_TILE_ID = '__BRASS_SHIM__';
 export const MIN_OVERLAP = 2;
 export const MAX_OVERLAP = 4;
 export const MIN_WORD_LEN = 4;
@@ -224,3 +287,4 @@ export const GILDED_TILE_BONUS = 75;
 export const KEYSTONE_SEAM_BONUS = 100;
 export const SPARED_TILE_BONUS = 25;
 export const SPARED_JOINT_BONUS = 60;
+export const PURE_WOOD_SHIM_BONUS = 100;
